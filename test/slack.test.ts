@@ -1,0 +1,120 @@
+import { expect, test } from "bun:test";
+import { batchBody, checkReply, concernsOwner, explain, fromSocket, isOurs, MARK, SLACK_MANIFEST, slackOn, slackTokens, type SlackEvent, type SlackState, socketOnce } from "../src/slack";
+
+const ev = (o: Record<string, unknown> = {}) => fromSocket({ type: "message", channel: "C1", channel_type: "channel", ts: "2.2", thread_ts: "1.1", user: "U2", text: "fyi", ...o }, "U1") as SlackEvent;
+
+const st = (threads: SlackState["threads"] = {}, sent: Record<string, number> = {}): SlackState => ({ acked: 0, threads, sent });
+const cfg = { slack: { channels: ["C1"], daily_limit: 2 } };
+const today = "2026-12-02";
+
+test("Slack is on when the app turned it on, or when config.toml has a token and it is not turned off", () => {
+  expect(slackOn(undefined)).toBe(false);
+  expect(slackOn({ channels: ["C1"] })).toBe(false);
+  expect(slackOn({ enabled: true })).toBe(true);
+  expect(slackOn({ app_token: "xapp-1" })).toBe(true);
+  expect(slackOn({ app_token: "xapp-1", enabled: false })).toBe(false);
+});
+
+test("tokens come from the team's shared keys the app stores, then config.toml", () => {
+  expect(slackTokens({}, { SLACK_APP_TOKEN: "xapp-1", SLACK_USER_TOKEN: "xoxp-1" })).toEqual({ app: "xapp-1", user: "xoxp-1" });
+  expect(slackTokens({ slack: { app_token: "xapp-2", user_token: "xoxp-2" } }, {})).toEqual({ app: "xapp-2", user: "xoxp-2" });
+});
+
+test("Slack errors the owner can fix become codes the app explains", () => {
+  expect(explain(new Error("slack auth.test: invalid_auth"))).toBe("token_rejected");
+  expect(explain(new Error("slack apps.connections.open: not_allowed_token_type"))).toBe("token_type");
+  expect(explain(new Error("slack conversations.replies: missing_scope"))).toBe("missing_scope");
+});
+
+test("the app manifest asks only for the owner's own message scopes, over Socket Mode", () => {
+  expect(SLACK_MANIFEST.settings.socket_mode_enabled).toBe(true);
+  expect(SLACK_MANIFEST.oauth_config.scopes.user).toContain("chat:write");
+  expect(JSON.stringify(SLACK_MANIFEST)).not.toContain("bot");
+});
+
+test("Noop's own posts are recognised by their ts, so an empty signature still works", () => {
+  const s: SlackState = { acked: 0, threads: {}, sent: {}, ours: ["5.5"] };
+  expect(isOurs(s, { ts: "5.5", text: "PR merged." })).toBe(true);
+  expect(isOurs(s, { ts: "6.6", text: "PR merged." })).toBe(false);
+  expect(isOurs(s, { ts: "6.6", text: `ok\n\n${MARK}` })).toBe(true);
+});
+
+test("only DMs, mentions and the owner's threads reach the spool; never the owner's or Noop's own lines", () => {
+  const e = ev();
+  expect(concernsOwner(e, new Set())).toBe(false);
+  expect(concernsOwner(e, new Set(["C1:1.1"]))).toBe(true);
+  expect(concernsOwner({ ...e, mention: true }, new Set())).toBe(true);
+  expect(concernsOwner({ ...e, dm: true, self: true }, new Set())).toBe(false);
+  expect(concernsOwner({ ...e, dm: true, text: `ok\n\n${MARK}` }, new Set())).toBe(false);
+});
+
+test("automatic replies: facts and precedents with evidence, in an allowed place, without commitments", () => {
+  const s = st({ "C1:1.1": { task: "T-1" }, "C2:1.1": {}, "D5:1.1": {} });
+  const ok = { channel: "C1", thread: "1.1", text: "PR #12 merged this morning.", kind: "fact", evidence: "https://github.com/o/r/pull/12" };
+  expect(checkReply(ok, s, cfg, today)).toBeNull();
+  expect(checkReply({ ...ok, channel: "D5" }, s, cfg, today)).toBeNull(); // DMs are allowed
+  expect(checkReply({ ...ok, channel: "C2" }, s, cfg, today)).toContain("not in [slack] channels");
+  expect(checkReply({ ...ok, thread: "9.9" }, s, cfg, today)).toContain("did not come in");
+  expect(checkReply({ ...ok, kind: "opinion" }, s, cfg, today)).toContain("card");
+  expect(checkReply({ ...ok, evidence: "I looked" }, s, cfg, today)).toContain("--evidence");
+  for (const t of ["没问题，下周给你", "I'll send it tomorrow", "同意", "报价 ¥ 3000", "12月5日前完成", "Sounds good"])
+    expect(checkReply({ ...ok, text: t }, s, cfg, today)).toContain("commits the owner");
+  expect(checkReply(ok, st({ "C1:1.1": { replied: "2.0" } }), cfg, today)).toContain("one reply per thread");
+  expect(checkReply(ok, st({ "C1:1.1": { owner: true } }), cfg, today)).toContain("owner already replied");
+  expect(checkReply(ok, st({ "C1:1.1": {} }, { [today]: 2 }), cfg, today)).toContain("daily limit");
+});
+
+test("a reply the owner chose on a card goes out only after the answer, from that card's task, unless C", () => {
+  const s = st({ "C2:1.1": { task: "T-1" } }); // C2 is not allowlisted: an owner-approved reply may still go there
+  const r = { channel: "C2", thread: "1.1", text: "Yes, ship it on Friday.", decision: "D-1" };
+  expect(checkReply(r, s, cfg, today, {})).toContain("no owner answer");
+  expect(checkReply(r, s, cfg, today, { answer: "A", task: "T-2" })).toContain("another task");
+  expect(checkReply(r, s, cfg, today, { answer: "C: 不回复" })).toContain("chose not to reply");
+  expect(checkReply(r, s, cfg, today, { answer: "A", task: "T-1" })).toBeNull();
+});
+
+test("the batch task tells the agent to post only through noop slack reply", () => {
+  const b = batchBody([{ ...ev({ channel_type: "im", text: "when is the release?" }), channel: "D9", thread: "1.1" }], {});
+  expect(b).toContain("noop slack reply");
+  expect(b).toContain("D9 thread=1.1");
+  expect(b).toContain("noop slack thread --channel <channel>");
+  expect(b).toContain("Never post to Slack any other way");
+  expect(b).toContain("no Slack connector or MCP");
+});
+
+test("Socket Mode message events become watch events; edits, joins and bot posts do not", () => {
+  const ev = { type: "message", channel: "C1", channel_type: "channel", user: "U2", ts: "2.2", thread_ts: "1.1", text: "<@U1> can you look?" };
+  expect(fromSocket(ev, "U1")).toEqual({ channel: "C1", ts: "2.2", thread: "1.1", user: "U2", dm: false, mention: true, self: false, text: "<@U1> can you look?" });
+  expect(fromSocket({ ...ev, channel_type: "im", thread_ts: undefined, text: "hi" }, "U1")).toMatchObject({ dm: true, mention: false, thread: "2.2" });
+  expect(fromSocket({ ...ev, user: "U1" }, "U1")?.self).toBe(true);
+  expect(fromSocket({ ...ev, subtype: "message_changed" }, "U1")).toBeNull();
+  expect(fromSocket({ ...ev, subtype: "channel_join" }, "U1")).toBeNull();
+  expect(fromSocket({ type: "message", subtype: "bot_message", channel: "C1", ts: "3", bot_id: "B1" }, "U1")).toBeNull();
+  expect(fromSocket({ type: "reaction_added" }, "U1")).toBeNull();
+});
+
+test("Socket Mode: each envelope is acknowledged after the event was handed over, and disconnect closes", async () => {
+  const order: string[] = [];
+  const server = Bun.serve({
+    port: 0,
+    fetch: (req, srv) => (srv.upgrade(req) ? undefined : new Response("no", { status: 400 })),
+    websocket: {
+      open(ws) {
+        ws.send(JSON.stringify({ type: "hello" }));
+        ws.send(JSON.stringify({ envelope_id: "e1", type: "events_api", payload: { event: { type: "message", channel: "D9", channel_type: "im", user: "U2", ts: "1.1", text: "ping" } } }));
+        ws.send(JSON.stringify({ envelope_id: "e2", type: "events_api", payload: { event: { type: "message", subtype: "message_deleted", channel: "D9", ts: "1.2" } } }));
+      },
+      message(ws, m) {
+        order.push(`ack ${JSON.parse(String(m)).envelope_id}`);
+        if (order.length === 2) ws.send(JSON.stringify({ type: "disconnect", reason: "refresh_requested" }));
+      },
+    },
+  });
+  try {
+    const got: SlackEvent[] = [];
+    const c = socketOnce(`ws://localhost:${server.port}`, "U1", (e) => { order.push(`event ${e.ts}`); got.push(e); });
+    expect(await c.done).toContain("closed");
+    expect(order).toEqual(["event 1.1", "ack e1", "ack e2"]);
+    expect(got[0]).toMatchObject({ channel: "D9", dm: true, text: "ping" });
+  } finally { server.stop(true); }
+});
