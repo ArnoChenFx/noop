@@ -30,8 +30,13 @@ export function ReaderSheet(props: {
   const shown = signal(false);
   const panel = createMotion();
   const distance = () => (props.expanded ? props.availableWidth : props.width);
+  // `open` is derived from the report on show, so switching reports re-runs this with `open` still true: only an
+  // actual open or close plays the slide, not every report picked while the sheet is up.
+  let wasOpen = false;
   effect(() => {
     const open = props.open;
+    if (open === wasOpen) return;
+    wasOpen = open;
     untracked(() => {
       const from = distance();
       if (open) {
