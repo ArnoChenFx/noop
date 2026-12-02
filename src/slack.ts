@@ -317,10 +317,13 @@ export type SlackStatus = {
   error?: string;
   /** names of the allowed channels, by ID, as far as Slack told them (needs `channels:read`/`groups:read`) */
   names?: Record<string, string>;
+  /** the last Check from Settings (`checkSlack`), kept until the next one */
+  check?: SlackCheck;
   /** today's messages that reached Noop, replies sent, and messages waiting for the next batch */
   received: number; replied: number; waiting: number;
 };
-let live: Omit<SlackStatus, "received" | "replied" | "waiting" | "names"> = { state: "off" };
+let live: Omit<SlackStatus, "received" | "replied" | "waiting" | "names" | "check"> = { state: "off" };
+let lastCheck: SlackCheck | undefined;
 /** Channel ID → name, looked up once per ID; IDs Slack would not name are retried after an hour. */
 const names: Record<string, string> = {};
 const unnamed = new Map<string, number>();
@@ -343,7 +346,44 @@ export function slackStatus(): SlackStatus {
   const s = readState();
   const day = new Date().toISOString().slice(0, 10);
   const known = Object.fromEntries(allowedNow.filter((c) => names[c]).map((c) => [c, names[c]!]));
-  return { ...live, ...(Object.keys(known).length ? { names: known } : {}), received: s.received?.[day] ?? 0, replied: s.replies?.[day] ?? 0, waiting: live.state === "off" ? 0 : pending(s).events.length };
+  return { ...live, ...(Object.keys(known).length ? { names: known } : {}), ...(lastCheck ? { check: lastCheck } : {}), received: s.received?.[day] ?? 0, replied: s.replies?.[day] ?? 0, waiting: live.state === "off" ? 0 : pending(s).events.length };
+}
+
+/** One line of a Check: `id` is "app_token", "user_token", "scope:<scope>" or "channel:<ID>"; `detail` is data for
+ *  the app to word (the account, a Slack error code, a channel's name). */
+export type SlackCheckItem = { id: string; status: "ok" | "warn" | "fail"; detail?: string; code?: string };
+export type SlackCheck = { at: string; items: SlackCheckItem[] };
+
+/** Settings → Slack → Check: asks Slack, with the stored tokens, whether each token works, whether the user token has
+ *  every scope of the manifest (Slack lists them in auth.test's `x-oauth-scopes` header), and whether each allowed
+ *  channel can be read and has the owner in it. A few Web API calls to Slack, only when the owner presses Check. */
+export async function checkSlack(cfg: Cfg, at = new Date().toISOString()): Promise<SlackCheck> {
+  await sharedSecrets(cfg).catch(() => {});
+  const tok = slackTokens(cfg);
+  const items: SlackCheckItem[] = [];
+  const fail = (id: string, e: unknown) => items.push({ id, status: "fail", code: explain(e) });
+  if (!tok.app) items.push({ id: "app_token", status: "fail", code: "missing" });
+  else await slackApi(tok.app, "apps.connections.open").then(() => items.push({ id: "app_token", status: "ok" }), (e) => fail("app_token", e));
+  let scopes: string[] | undefined;
+  if (!tok.user) items.push({ id: "user_token", status: "fail", code: "missing" });
+  else {
+    try {
+      const r = await fetch(`${API}/auth.test`, { method: "POST", headers: { Authorization: `Bearer ${tok.user}` } });
+      const j = await r.json() as any;
+      if (!j.ok) throw new Error(`slack auth.test: ${j.error ?? r.status}`);
+      items.push({ id: "user_token", status: "ok", detail: `@${j.user} · ${j.team}` });
+      scopes = (r.headers.get("x-oauth-scopes") ?? "").split(",").map((x) => x.trim()).filter(Boolean);
+    } catch (e) { fail("user_token", e); }
+  }
+  if (scopes) for (const sc of SLACK_MANIFEST.oauth_config.scopes.user) items.push({ id: `scope:${sc}`, status: scopes.includes(sc) ? "ok" : "fail", ...(scopes.includes(sc) ? {} : { code: "missing" }) });
+  if (tok.user && scopes) for (const id of cfg.slack?.channels ?? []) {
+    try {
+      const c = (await slackApi(tok.user, "conversations.info", { channel: id })).channel ?? {};
+      if (c.name) names[id] = c.name;
+      items.push({ id: `channel:${id}`, status: c.is_member === false ? "warn" : "ok", detail: c.name, ...(c.is_member === false ? { code: "not_in_channel" } : {}) });
+    } catch (e) { const m = String((e as Error)?.message ?? e); items.push({ id: `channel:${id}`, status: "fail", code: /channel_not_found/.test(m) ? "channel_not_found" : explain(e) }); }
+  }
+  return lastCheck = { at, items };
 }
 
 /** Turns a Slack API error into a sentence the owner can act on. */

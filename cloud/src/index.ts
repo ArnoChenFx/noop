@@ -1004,6 +1004,11 @@ export class Hub extends DurableObject<Env> {
       this.toInbox({ type: "update" });
       return json({ ok: true });
     }
+    if (p === "/api/slack/check" && m === "POST") { // owner: Settings → Slack → Check; the primary asks Slack and pushes the result
+      if (who === "machine") return json({ error: "forbidden" }, 403);
+      this.toInbox({ type: "slack_check" });
+      return json({ ok: true });
+    }
     if (p === "/api/fleet/auth" && m === "POST") { // owner: pin how one machine signs in to a CLI; the primary writes fleet/auth.json
       if (who === "machine") return json({ error: "forbidden" }, 403);
       const { host, cli, mode } = (await req.json().catch(() => ({}))) as { host?: unknown; cli?: unknown; mode?: unknown };

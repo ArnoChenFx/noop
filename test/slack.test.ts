@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import type { Cfg } from "../src/core";
-import { batchBody, checkReply, concernsOwner, explain, fromSocket, isOurs, MARK, modelLabel, nameChannels, replyBlocks, signature, SLACK_MANIFEST, slackOn, slackTokens, type SlackEvent, type SlackState, socketOnce } from "../src/slack";
+import { batchBody, checkReply, checkSlack, concernsOwner, explain, fromSocket, isOurs, MARK, modelLabel, nameChannels, replyBlocks, signature, SLACK_MANIFEST, slackOn, slackTokens, type SlackEvent, type SlackState, socketOnce } from "../src/slack";
 
 const ev = (o: Record<string, unknown> = {}) => fromSocket({ type: "message", channel: "C1", channel_type: "channel", ts: "2.2", thread_ts: "1.1", user: "U2", text: "fyi", ...o }, "U1") as SlackEvent;
 
@@ -158,4 +158,29 @@ test("nameChannels: one conversations.info per new ID; an ID Slack will not name
 
 test("the manifest asks to read channel names", () => {
   expect(SLACK_MANIFEST.oauth_config.scopes.user).toEqual(expect.arrayContaining(["channels:read", "groups:read"]));
+});
+
+test("checkSlack: both tokens, every manifest scope from x-oauth-scopes, and each allowed channel", async () => {
+  const real = globalThis.fetch;
+  process.env.NOOP_SLACK_APP_TOKEN = "xapp-1"; process.env.NOOP_SLACK_USER_TOKEN = "xoxp-1";
+  const granted = SLACK_MANIFEST.oauth_config.scopes.user.filter((x) => x !== "groups:read");
+  globalThis.fetch = (async (u: string, init: RequestInit) => {
+    const m = String(u).split("/").pop();
+    const ch = new URLSearchParams(String(init.body ?? "")).get("channel");
+    if (m === "apps.connections.open") return Response.json({ ok: true, url: "wss://x" });
+    if (m === "auth.test") return Response.json({ ok: true, user: "jason", team: "Acme" }, { headers: { "x-oauth-scopes": granted.join(",") } });
+    if (m === "conversations.info") return Response.json(ch === "CIN1" ? { ok: true, channel: { name: "eng", is_member: true } } : ch === "COUT1" ? { ok: true, channel: { name: "random", is_member: false } } : { ok: false, error: "channel_not_found" });
+    throw new Error(`unexpected ${u}`);
+  }) as typeof fetch;
+  try {
+    const c = await checkSlack({ slack: { channels: ["CIN1", "COUT1", "CGONE1"] } } as Cfg, "2026-12-02T10:00:00Z");
+    const by = Object.fromEntries(c.items.map((i) => [i.id, i]));
+    expect(by.app_token!.status).toBe("ok");
+    expect(by.user_token).toEqual({ id: "user_token", status: "ok", detail: "@jason · Acme" });
+    expect(by["scope:groups:read"]).toEqual({ id: "scope:groups:read", status: "fail", code: "missing" });
+    expect(by["scope:chat:write"]!.status).toBe("ok");
+    expect(by["channel:CIN1"]).toEqual({ id: "channel:CIN1", status: "ok", detail: "eng" });
+    expect(by["channel:COUT1"]).toEqual({ id: "channel:COUT1", status: "warn", detail: "random", code: "not_in_channel" });
+    expect(by["channel:CGONE1"]).toEqual({ id: "channel:CGONE1", status: "fail", code: "channel_not_found" });
+  } finally { globalThis.fetch = real; delete process.env.NOOP_SLACK_APP_TOKEN; delete process.env.NOOP_SLACK_USER_TOKEN; }
 });

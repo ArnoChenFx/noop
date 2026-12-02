@@ -7,6 +7,7 @@
 //   POST /api/messages {text, reply_to?, attachments?}  → owner message: answers D-/P-/L- ids, otherwise becomes a task for `lead`
 //   POST /api/uploads (multipart file)    → { url }   (the owner's images for a message: image/*, ≤ 10 MB)
 //   GET  /api/status                      → queue, decisions, hosts, accounts
+//   POST /api/slack/check                → Settings → Slack → Check: tokens, scopes and channels, asked of Slack
 //   POST /api/fleet/update               → every machine updates to the latest code; the designated host redeploys the cloud
 //   POST /api/media (multipart file)      → { url }   (workers upload screenshots/recordings here)
 //   GET  /media/<file>                    → attachment
@@ -27,7 +28,7 @@ import { localStore } from "./brain";
 import { type Brief, briefFeedback } from "./briefing";
 import { ensureWebClient } from "./webclient";
 import { localSecretList, localSecretPut } from "./secrets";
-import { OLD_MARK, SLACK_MANIFEST, slackOn, slackStatus } from "./slack";
+import { checkSlack, OLD_MARK, SLACK_MANIFEST, slackOn, slackStatus } from "./slack";
 import { type McpServer, mcpProblem, mcpServers } from "../app/mcp-servers";
 
 export type Event = {
@@ -632,6 +633,7 @@ export function startServer(cfg: Cfg, onOwnerTask: OwnerTask) {
         return json({ ok: true });
       }
       if (url.pathname === "/api/fleet/update" && req.method === "POST") return json({ ok: true, result: await updateFleet() });
+      if (url.pathname === "/api/slack/check" && req.method === "POST") return json({ ok: true, check: await checkSlack(loadConfig()) });
       if (url.pathname === "/api/fleet/auth" && req.method === "POST") {
         const b = (await req.json().catch(() => ({}))) as { host?: unknown; cli?: unknown; mode?: unknown };
         const r = await setHostAuth(b.host, b.cli, b.mode);

@@ -2569,6 +2569,11 @@ describe("commands", () => {
         slack = { ...slack, rules: { ...slack.rules, ...p.slack }, state: p.slack?.enabled ? "setup" : slack.state };
         return { body: view() };
       },
+      [`POST ${URL}/api/slack/check`]: () => ({ body: { ok: true, check: { at: "2026-12-02T10:30:00Z", items: [
+        { id: "app_token", status: "ok" }, { id: "user_token", status: "ok", detail: "@jason · Acme" },
+        { id: "scope:channels:history", status: "ok" }, { id: "scope:channels:read", status: "fail", code: "missing" },
+        { id: "channel:C0456EFGH", status: "warn", detail: "eng-release", code: "not_in_channel" },
+      ] } } }),
       [`GET ${URL}/api/secrets`]: () => ({ body: { secrets: keys } }),
       [`PUT ${URL}/api/secrets`]: (r: { body?: string | null }) => {
         const b = JSON.parse(r.body!); sent.push(b);
@@ -2625,6 +2630,15 @@ describe("commands", () => {
     await app.waitUntil(() => puts.length === 4);
     expect(puts[3]).toEqual({ slack: { channels: ["C0456EFGH"] } });
     await app.waitUntil(() => app.count("id:slack-channel-C0123ABCD") === 0);
+    // Check: the result folds to one line, opened by itself when something needs attention, and folds on a press
+    await app.press("id:slack-check-run");
+    await app.waitFor("text:2 of 5 checks need attention");
+    await app.waitFor("id:slack-check-item-scope:channels:read");
+    await app.waitFor("text:You are not in this channel: Noop only sees conversations you are in");
+    await app.press("id:slack-check-summary");
+    await app.waitUntil(() => app.count("id:slack-check-item-scope:channels:read") === 0);
+    await app.press("id:slack-check-summary");
+    await app.waitFor("id:slack-check-item-app_token");
     // the signature: Noop's own by default, previewed as the muted line under a reply
     await app.waitFor("text:🤖 Noop (lead) · Opus 5.5 acting for @you");
     await app.type("id:slack-signature", "Sent by my assistant");

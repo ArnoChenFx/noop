@@ -398,11 +398,16 @@ export const mediaDaysOf = (v: SettingsView | null | undefined): number => {
 };
 
 export type SlackRules = { enabled: boolean; channels: string[]; daily_limit: number; signature: string };
+/** One line of a Slack Check (src/slack.ts `checkSlack`): id "app_token", "user_token", "scope:<s>" or "channel:<ID>". */
+export type SlackCheckItem = { id: string; status: "ok" | "warn" | "fail"; detail?: string; code?: string };
+export type SlackCheck = { at: string; items: SlackCheckItem[] };
 export type SlackView = {
   state: "off" | "setup" | "connecting" | "connected" | "error";
   team?: string; user?: string; error?: string;
   /** allowed channels' names by ID, when the Slack app may read them */
   names?: Record<string, string>;
+  /** the last Check (Settings → Slack → Check), from the primary */
+  check?: SlackCheck;
   received: number; replied: number; waiting: number;
   rules: SlackRules;
   manifest: unknown;

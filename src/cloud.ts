@@ -8,13 +8,13 @@ import { homedir } from "node:os";
 import { basename, join } from "node:path";
 import { type Jwk, newVapidKeys } from "../cloud/src/push";
 import { ipAllowed, normalizeAllowList, parseAllowList } from "../cloud/src/ipallow";
-import { type Cfg, CODE, L, P, _commitPush, _pull, hostName, journal, locked, HOME_DIR } from "./core";
+import { type Cfg, CODE, L, P, _commitPush, _pull, hostName, journal, loadConfig, locked, HOME_DIR } from "./core";
 import { updateChannel } from "./channels";
 import { briefFeedback } from "./briefing";
 import { writeHubToml } from "./sync";
 import { build as telemetryBuild, telemetryEnabled } from "./telemetry";
 import { ensureWebClient } from "./webclient";
-import { slackStatus } from "./slack";
+import { checkSlack, slackStatus } from "./slack";
 import { type Event, MEDIA, appendEvent, applyOp, handleOwnerMessage, saveSettings, setMirror, settingsView, status, cancelTask, setHostAuth, updateFleet } from "./server";
 
 const base = (cfg: Cfg) => String(cfg.cloud?.url ?? "").replace(/\/$/, "");
@@ -132,6 +132,8 @@ export function startCloudBridge(cfg: Cfg) {
       await locked(async () => { briefFeedback(it.agent, it.useful === true); await _commitPush(`briefing feedback ${it.agent}`); });
     } else if (it.type === "update") {
       await updateFleet();
+    } else if (it.type === "slack_check") { // Settings → Slack → Check: the result rides on the Slack status, pushed when it changes
+      await checkSlack(loadConfig()).catch((e) => console.error(`slack check: ${e}`));
     } else if (it.type === "settings") {
       await saveSettings(it.patch);
       await call(cfg, "/api/host/state", { method: "PUT", body: JSON.stringify({ settings: settingsView() }) });

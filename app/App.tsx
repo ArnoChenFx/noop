@@ -179,6 +179,8 @@ import {
   settingsShown,
   slackSignature,
   slackCreateUrl,
+  type SlackCheck,
+  type SlackCheckItem,
   type SlackView,
   MEDIA_DAYS,
   mediaDaysOf,
@@ -3872,7 +3874,7 @@ function TeamSettings(props: { hub: Hub; push: Push; settings: Settings; wide: b
         </Group>
         </If>
         <If when={on("slack")}>
-          <SlackSettings settings={props.settings} Wrap={Group} />
+          <SlackSettings hub={props.hub} settings={props.settings} Wrap={Group} />
         </If>
         <If when={on("mcp")}>
         <Group title={L("Keys", "密钥")} hint={SECRETS_HINT()}>
@@ -4901,9 +4903,96 @@ function SlackChannelRows(props: { channels: string[]; names?: Record<string, st
   );
 }
 
+/** A Check line's title and what it found, in the owner's words. */
+function slackCheckLine(it: SlackCheckItem, names?: Record<string, string>): { title: string; mono: boolean; text: string } {
+  const [kind, arg = ""] = it.id.split(/:(.*)/s);
+  if (kind === "scope") return { title: arg, mono: true, text: it.status === "ok" ? L("Granted", "已授予")
+    : L("Missing: add it under OAuth & Permissions → User Token Scopes, then Reinstall to Workspace", "缺少：在 OAuth & Permissions → User Token Scopes 添加，再点 Reinstall to Workspace") };
+  if (kind === "channel") return { title: `#${it.detail ?? names?.[arg] ?? arg}`, mono: !(it.detail ?? names?.[arg]), text:
+    it.status === "ok" ? L("Readable, and you are in it", "可读取，你在频道里")
+    : it.code === "not_in_channel" ? L("You are not in this channel: Noop only sees conversations you are in", "你不在这个频道里：Noop 只能看到你所在的对话")
+    : it.code === "channel_not_found" ? L("Not found, or a private channel you are not in", "找不到频道，或是你不在其中的私有频道")
+    : it.code === "missing_scope" ? L("Needs channels:read and groups:read to be read", "需要 channels:read 和 groups:read 才能读取")
+    : slackError(it.code) };
+  const app = kind === "app_token";
+  return { title: app ? L("App token", "App 令牌") : L("User token", "用户令牌"), mono: false, text:
+    it.status === "ok" ? (it.detail ?? L("Works", "可用"))
+    : it.code === "missing" ? L(`Not set: paste it in step ${app ? 2 : 3} below`, `未设置：在下方第 ${app ? 2 : 3} 步粘贴`)
+    : slackError(it.code) };
+}
+
+/** Settings → Slack → Check: the primary asks Slack whether both tokens work, every permission the app needs is
+ *  granted, and each allowed channel can be read. The result folds to one line; it opens by itself on a problem. */
+function SlackCheckRows(props: { hub: Hub; view: () => SlackView; reload: () => void }) {
+  const checking = signal(false), note = signal(""), local = signal<SlackCheck | undefined>(undefined);
+  const open = signal<boolean | undefined>(undefined);
+  const result = () => { const a = local(), b = props.view().check; return a && (!b || a.at >= b.at) ? a : b; };
+  const bad = () => (result()?.items ?? []).filter((i) => i.status !== "ok");
+  const expanded = () => open() ?? bad().length > 0;
+  const run = async () => {
+    checking.set(true); note.set(""); open.set(undefined);
+    const before = props.view().check?.at ?? "";
+    const r = await props.hub.api("POST", "/api/slack/check");
+    if (!r.ok) {
+      checking.set(false);
+      note.set(r.status === 404 ? L("The server runs an older Noop: update all machines to check", "服务端的 Noop 版本较旧：更新所有机器后才能检查")
+        : L(`Could not start the check (${r.status || "offline"})`, `无法开始检查（${r.status || "离线"}）`));
+      return;
+    }
+    if (r.data.check) { local.set(r.data.check as SlackCheck); checking.set(false); return; }
+    // through the cloud: the primary checks and pushes the result with the settings; read them again until it is there
+    for (let i = 0; i < 20 && (props.view().check?.at ?? "") <= before; i++) { await new Promise((ok) => setTimeout(ok, 1500)); props.reload(); }
+    checking.set(false);
+    if ((props.view().check?.at ?? "") <= before) note.set(L("The primary machine did not answer. Is it online?", "主控机没有回应，它在线吗？"));
+  };
+  const time = (at: string) => new Date(at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  return (
+    <>
+      <SettingsItem testID="slack-check" style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+        <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+          <Text style={{ fontSize: 14.5, color: colors.text, numberOfLines: 1 }}>{L("Check permissions", "检查权限")}</Text>
+          <Text testID="slack-check-note" style={{ fontSize: 12.5, color: note() ? colors.danger : colors.faint, numberOfLines: 2 }}>
+            {note() || L("Asks Slack whether the tokens, permissions and channels work", "向 Slack 确认令牌、权限和频道是否正常")}
+          </Text>
+        </View>
+        <Button label={checking() ? L("Checking…", "检查中…") : L("Check", "检查")} size="sm" variant="secondary" disabled={checking()} onPress={() => void run()} testID="slack-check-run" />
+      </SettingsItem>
+      <If when={result()}>
+        {(c) => (
+          <>
+            <SettingsItem testID="slack-check-summary" onPress={() => open.set(!expanded())} style={{ flexDirection: "row", alignItems: "center", gap: 10 }}>
+              <Indicator status={bad().some((i) => i.status === "fail") ? "error" : bad().length ? "waiting" : "online"} />
+              <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                <Text testID="slack-check-result" style={{ fontSize: 14.5, fontWeight: "600", color: colors.text, numberOfLines: 1 }}>
+                  {bad().length ? L(`${bad().length} of ${c().items.length} checks need attention`, `${c().items.length} 项检查中 ${bad().length} 项有问题`) : L(`All ${c().items.length} checks passed`, `${c().items.length} 项检查全部通过`)}
+                </Text>
+                <Text style={{ fontSize: 12.5, color: colors.faint, numberOfLines: 1 }}>{L(`Checked at ${time(c().at)}`, `检查于 ${time(c().at)}`)}</Text>
+              </View>
+              <Icon name={expanded() ? "chevron-up" : "chevron-down"} size={14} tint={colors.faint} />
+            </SettingsItem>
+            <If when={expanded()}>
+              <Each of={c().items} key={(i) => i.id}>
+                {(i) => (
+                  <SettingsItem testID={`slack-check-item-${i().id}`} style={{ flexDirection: "row", alignItems: "flex-start", gap: 10, paddingLeft: 34 }}>
+                    <Icon name={i().status === "ok" ? "check" : "close"} size={14} tint={i().status === "ok" ? colors.up : i().status === "warn" ? colors.warn : colors.danger} />
+                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                      <Text style={{ fontSize: 13.5, color: colors.text, fontFamily: slackCheckLine(i(), props.view().names).mono ? MONO : undefined, numberOfLines: 1 }}>{slackCheckLine(i(), props.view().names).title}</Text>
+                      <Text style={{ fontSize: 12.5, color: i().status === "ok" ? colors.faint : i().status === "warn" ? colors.warn : colors.danger, numberOfLines: 3 }}>{slackCheckLine(i(), props.view().names).text}</Text>
+                    </View>
+                  </SettingsItem>
+                )}
+              </Each>
+            </If>
+          </>
+        )}
+      </If>
+    </>
+  );
+}
+
 /** Settings → Slack: turn it on, connect the workspace in three steps, and set what Noop may answer by itself.
  *  `Wrap` is the page's section (Group on wide pages, Section on phones). */
-function SlackSettings(props: { settings: Settings; Wrap: (p: { title: string; hint?: string; children: JSX.Element }) => JSX.Element }) {
+function SlackSettings(props: { hub: Hub; settings: Settings; Wrap: (p: { title: string; hint?: string; children: JSX.Element }) => JSX.Element }) {
   const st = props.settings;
   const { view, save } = st;
   void st.loadSecrets();
@@ -4945,6 +5034,9 @@ function SlackSettings(props: { settings: Settings; Wrap: (p: { title: string; h
               </View>
               <Switch testID="slack-enabled" label={L("Watch Slack", "关注 Slack")} checked={v().rules.enabled} onChange={(on) => void save(patches.slack({ enabled: on }))} />
             </SettingsItem>
+            <If when={v().rules.enabled}>
+              <SlackCheckRows hub={props.hub} view={v} reload={st.load} />
+            </If>
           </W>
           <W title={L("Connect your workspace", "连接工作区")} hint={L(
             "A Slack app of your own, created from Noop's template. It reads and replies as you and only sees conversations you are in. The tokens are sealed and stay with your machines; Noop never shows them again.",
@@ -5261,7 +5353,7 @@ function PhoneSettingsSection(props: { section: PhoneSection; hub: Hub; push: Pu
         </Section>
       </If>
       <If when={is("slack")}>
-        <SlackSettings settings={props.settings} Wrap={Section} />
+        <SlackSettings hub={props.hub} settings={props.settings} Wrap={Section} />
       </If>
       <If when={is("storage")}>
         <Section title={L("Image retention", "图片保留")} hint={MEDIA_HINT()}>
