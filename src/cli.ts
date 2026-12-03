@@ -966,13 +966,21 @@ export async function tick(cfg: Cfg, background = false) {
   if (!background) await Promise.all(jobs);
 }
 
+/** The gate a stall belongs to, with live figures blanked. The resource line embeds mem/disk/load, which change every
+ *  tick, so comparing the full text throttled nothing: on 2026-12-02/03 a disk below the hard floor wrote 630 of 832
+ *  journal lines as the same "none started" line. Pure, so it is testable. */
+export function stallKey(stall: string): string {
+  return stall.replace(/[-+]?\d+(?:\.\d+)?/g, "#");
+}
+
 /** Journal a tick that started nothing while tasks wait, at most once an hour per reason (T-2406). */
 let lastStall = "", lastStallAt = 0;
 function noteStall(host: string, stall: string, queued: number) {
   if (!stall || !queued) return;
   const now = Date.now();
-  if (stall === lastStall && now - lastStallAt < 3_600_000) return;
-  lastStall = stall; lastStallAt = now;
+  const key = stallKey(stall);
+  if (key === lastStall && now - lastStallAt < 3_600_000) return;
+  lastStall = key; lastStallAt = now;
   journal(host, L(`⏸ ${queued} task(s) queued, none started: ${stall}`, `⏸ ${queued} 个任务在排队，一个都没启动：${stall}`));
 }
 
